@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Letra de arena</title>
+<meta name="claude:search" content="Animación en canvas donde cada línea de una letra se forma con granos de colores, se deshace como arena que cae y se amontona abajo; luego la arena vuelve a formar la siguiente línea. Parecida a los videos de lyrics con código estilo falling sand.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@800&display=swap" rel="stylesheet">
+<style>
+  :root { --bg: #0b0c11; color-scheme: dark; box-sizing: border-box;
+    padding-top: env(safe-area-inset-top, 0px); padding-bottom: env(safe-area-inset-bottom, 0px); }
+  html, body { height: 100%; margin: 0; background: var(--bg); overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; }
+  #pick { position: fixed; left: 50%; top: 52%; transform: translateX(-50%);
+    width: min(560px, 88vw); color: #c9c6e0; font: 14px system-ui, sans-serif; text-align: center; }
+  #pick input { max-width: 100%; }
+  #start { position: fixed; left: 50%; top: 60%; transform: translateX(-50%); padding: 14px 28px;
+    font: 800 16px Montserrat, system-ui, sans-serif; color: #0b0c11; background: #d6d3ee;
+    border: 0; border-radius: 999px; cursor: pointer; }
+  #start:focus-visible { outline: 3px solid #4cc9f0; outline-offset: 3px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<audio id="audio" preload="auto"></audio>
+<label id="pick">Elige tu canción: <input type="file" id="song" accept="audio/*"></label>
+<button id="start">Toca para empezar</button>
+<script>
+/* ====== EDITA AQUÍ ====== */
+const INTRO = "te estoy correteando";               // primera pantalla
+const LETRA = `
+Te estoy correteando, ya sal de mi mente, que te quiero ver (¡uh!)
+Ya van varios días enfermo de ti, dale, ven, cúrame (¡ah!)
+Cuéntame, ¿qué ha sido de ti?
+Extráñame (extráñame), te extraño a ti
+Te estoy correteando, ya sal de mi mente, que te quiero ver
+Ya van varios días enfermo de ti, dale, ven, cúrame
+Cuéntame, ¿qué ha sido de ti?
+Extráñame, te extraño a ti
+No sabes, no sabes verme
+No puedo si tú no estás cerca de mí
+Me va a matar estar sin ti
+Te estoy correteando, ya sal de mi mente, que te quiero ver
+Ya van varios días enfermo de ti, dale, ven, cúrame
+Cuéntame, ¿qué ha sido de ti?
+Extráñame, te extraño a ti
+Todo se va, ya no pregunta por mí, eh
+Todo se va, ella se va, ya no pregunta por mí
+No estás acá, no estás aquí
+Te quiero acá, voy a morir, escúchame
+`;                                         // una línea por renglón
+const CELL = 3;                            // tamaño del grano en px
+const CANCION = "cancion.mp3";             // nombre de tu audio (misma carpeta que este archivo)
+const TIEMPOS = [];                        // opcional: segundo en que debe estar lista cada línea
+                                           // (la primera es INTRO). Ej: [0, 4.5, 9, 13.2, ...]
+/* ======================== */
+
+let LINES = [INTRO, ...LETRA.split("\n").map(s => s.trim()).filter(Boolean)];
+const PALETTE = ["#f4486d","#ff7b00","#ffd23f","#7be07d","#2ec4b6","#4cc9f0","#4361ee","#9b5de5","#f15bb5","#ffffff"];
+const TEXT_COLOR = PALETTE.length;
+const COLORS = [...PALETTE, "#d6d3ee"];
+const RGB = COLORS.map(h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16)));
+
+const cv = document.getElementById("c"), ctx = cv.getContext("2d");
+let W, H, cols, rows, pile, pcv, pctx, pimg, dirty;
+let flying = [], falling = [], phase, t0 = 0, line = -1, last = 0;
+
+const rnd = (a, b) => a + Math.random() * (b - a);
+const rndColor = () => Math.floor(Math.random() * PALETTE.length);
+const ease = t => t < .5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+
+function setPile(i, c) {
+  pile[i] = c + 1;
+  const d = pimg.data, o = i * 4, k = RGB[c];
+  d[o] = k[0]; d[o + 1] = k[1]; d[o + 2] = k[2]; d[o + 3] = 255; dirty = true;
+}
+function clearPile(i) { pile[i] = 0; pimg.data[i * 4 + 3] = 0; dirty = true; }
+
+function init() {
+  W = cv.width = innerWidth; H = cv.height = innerHeight;
+  cols = Math.ceil(W / CELL); rows = Math.ceil(H / CELL);
+  pile = new Uint8Array(cols * rows);
+  pcv = document.createElement("canvas"); pcv.width = cols; pcv.height = rows;
+  pctx = pcv.getContext("2d"); pimg = pctx.createImageData(cols, rows);
+  flying = []; falling = []; line = -1; startLine();
+}
+
+function targets(text) {
+  const o = document.createElement("canvas"); o.width = cols; o.height = rows;
+  const x = o.getContext("2d");
+  let fs = Math.min(rows * 0.12, cols * 0.1), lines;
+  const font = s => `800 ${s}px Montserrat, Poppins, system-ui, sans-serif`;
+  for (;;) {
+    x.font = font(fs);
+    lines = []; let cur = "";
+    for (const w of text.split(" ")) {
+      const test = cur ? cur + " " + w : w;
+      if (x.measureText(test).width > cols * 0.9 && cur) { lines.push(cur); cur = w; } else cur = test;
+    }
+    lines.push(cur);
+    if (lines.length * fs * 1.25 <= rows * 0.4 && lines.every(l => x.measureText(l).width <= cols * 0.92)) break;
+    fs *= 0.9;
+  }
+  x.fillStyle = "#fff"; x.textAlign = "center"; x.textBaseline = "middle";
+  const top = rows * 0.36 - (lines.length - 1) * fs * 0.625;
+  lines.forEach((l, i) => x.fillText(l, cols / 2, top + i * fs * 1.25));
+  const d = x.getImageData(0, 0, cols, rows).data, out = [];
+  for (let i = 0; i < cols * rows; i++) if (d[i * 4 + 3] > 140) out.push(i);
+  return out;
+}
+
+function startLine() {
+  line = (line + 1) % LINES.length;
+  const tg = targets(LINES[line]);
+  for (let i = tg.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [tg[i], tg[j]] = [tg[j], tg[i]]; }
+  const occ = [];
+  for (let i = 0; i < pile.length; i++) if (pile[i]) occ.push(i);   // índice menor = más arriba
+  flying = tg.map((ti, k) => {
+    let sx, sy, c;
+    if (k < occ.length) { const i = occ[k]; sx = i % cols; sy = (i / cols) | 0; c = pile[i] - 1; clearPile(i); }
+    else { sx = rnd(0, cols); sy = -rnd(0, 60); c = rndColor(); }
+    return { sx, sy, tx: ti % cols, ty: (ti / cols) | 0, c, delay: rnd(0, .5),
+             tc: Math.random() < .08 ? rndColor() : TEXT_COLOR, rel: rnd(0, 1.3), x: sx, y: sy };
+  });
+  phase = "reform"; t0 = performance.now();
+}
+
+function stepFalling() {
+  const next = [];
+  for (const p of falling) {
+    p.v = Math.min((p.v || 0) + 0.25, 4);
+    let settled = false;
+    for (let s = 0, n = 1 + (p.v | 0); s < n && !settled; s++) {
+      if (p.y >= rows - 1) { settled = true; break; }
+      const dl = Math.random() < .5 ? -1 : 1;
+      if (!pile[(p.y + 1) * cols + p.x]) p.y++;
+      else if (p.x + dl >= 0 && p.x + dl < cols && !pile[(p.y + 1) * cols + p.x + dl] && !pile[p.y * cols + p.x + dl]) { p.x += dl; p.y++; }
+      else if (p.x - dl >= 0 && p.x - dl < cols && !pile[(p.y + 1) * cols + p.x - dl] && !pile[p.y * cols + p.x - dl]) { p.x -= dl; p.y++; }
+      else settled = true;
+    }
+    if (settled) {
+      let y = p.y; while (y > 0 && pile[y * cols + p.x]) y--;
+      setPile(y * cols + p.x, p.c);
+    } else next.push(p);
+  }
+  falling = next;
+}
+
+function update(now, dt) {
+  const t = (now - t0) / 1000;
+  if (phase === "reform") {
+    let done = true;
+    for (const p of flying) {
+      const k = Math.min(1, Math.max(0, (t - p.delay) / 1.3)), e = ease(k);
+      const w = Math.sin(k * Math.PI) * 6;
+      p.x = p.sx + (p.tx - p.sx) * e + Math.sin(p.ty * .3 + t * 6) * w * .3;
+      p.y = p.sy + (p.ty - p.sy) * e;
+      if (k < 1) done = false;
+    }
+    if (done) { phase = "hold"; t0 = now; }
+  } else if (phase === "hold") {
+    const timed = started && TIEMPOS[line + 1] !== undefined;
+    if (timed ? audio.currentTime >= TIEMPOS[line + 1] - 3.2 : t > 0.9 + Math.min(LINES[line].length, 40) * 0.05) { phase = "release"; t0 = now; }
+  } else if (phase === "release") {
+    const keep = [];
+    for (const p of flying) {
+      if (t >= p.rel) falling.push({ x: p.tx, y: p.ty, c: rndColor(), v: 0 });
+      else keep.push(p);
+    }
+    flying = keep;
+    if (!flying.length && (!falling.length || t > 4)) phase = "wait";
+  } else if (phase === "wait") {
+    const timed = started && TIEMPOS[line + 1] !== undefined;
+    if (!timed || audio.currentTime >= TIEMPOS[line + 1] - 1.8) startLine();
+  }
+  stepFalling();
+}
+
+function draw() {
+  ctx.fillStyle = "#0b0c11"; ctx.fillRect(0, 0, W, H);
+  if (dirty) { pctx.putImageData(pimg, 0, 0); dirty = false; }
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(pcv, 0, 0, cols * CELL, rows * CELL);
+  const b = COLORS.map(() => []);
+  for (const p of flying) {
+    const moving = phase === "reform" && p.x !== p.tx;
+    b[moving ? p.c : p.tc].push(p.x, p.y);
+  }
+  for (const p of falling) b[p.c].push(p.x, p.y);
+  b.forEach((pts, ci) => {
+    if (!pts.length) return;
+    ctx.fillStyle = COLORS[ci]; ctx.beginPath();
+    for (let i = 0; i < pts.length; i += 2) ctx.rect(Math.round(pts[i]) * CELL, Math.round(pts[i + 1]) * CELL, CELL, CELL);
+    ctx.fill();
+  });
+}
+
+function frame(now) {
+  const dt = Math.min(.05, (now - last) / 1000); last = now;
+  update(now, dt); draw(); requestAnimationFrame(frame);
+}
+
+addEventListener("pointerdown", () => { if (started && !TIEMPOS.length && phase === "hold") { phase = "release"; t0 = performance.now(); } });
+let rz; addEventListener("resize", () => { clearTimeout(rz); rz = setTimeout(init, 200); });
+const audio = document.getElementById("audio"), btn = document.getElementById("start");
+let started = false;
+if (CANCION) audio.src = CANCION;  // se usa si no eliges archivo en la página
+btn.onclick = () => {
+  const f = document.getElementById("song").files[0];
+  if (f) audio.src = URL.createObjectURL(f);
+  document.getElementById("pick").remove(); started = true; btn.remove();
+  if (audio.src) { audio.currentTime = 0; audio.play().catch(() => {}); }
+  line = -1; flying = []; falling = []; startLine();
+};
+const go = () => { init(); requestAnimationFrame(t => { last = t; frame(t); }); };
+(document.fonts ? document.fonts.load("800 40px Montserrat") : Promise.resolve()).catch(() => {}).then(go);
+</script>
+</body>
+</html>
